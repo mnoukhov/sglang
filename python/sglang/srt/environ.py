@@ -365,6 +365,9 @@ class Envs:
     # IPC, broadcasters, and ports
     # ===================================================================
     SGLANG_USE_PICKLE_IPC = EnvBool(True)
+    # Return output top logprobs as flat base64 arrays for every non-streaming request
+    # that asks for them, even when a proxy (e.g. the router) drops the per-request flags.
+    SGLANG_DEFAULT_FLAT_OUTPUT_TOP_LOGPROBS_B64 = EnvBool(False)
     # Log top-level PickleWrapper frames unwrapped on msgpack IPC decode.
     SGLANG_LOG_PICKLE_IPC_OBJECTS = EnvBool(False)
     SGLANG_USE_MESSAGE_QUEUE_BROADCASTER = EnvBool(True)

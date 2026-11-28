@@ -441,6 +441,22 @@ class GenerateReqInput:
 
         self._validate_rid_uniqueness()
 
+    def apply_default_flat_output_top_logprobs(self):
+        """Opt native non-streaming top-logprob requests into flat base64 output.
+
+        Gated by SGLANG_DEFAULT_FLAT_OUTPUT_TOP_LOGPROBS_B64. Called only from the native
+        /generate endpoint; OpenAI-compatible responses keep nested top logprobs.
+        """
+        if not envs.SGLANG_DEFAULT_FLAT_OUTPUT_TOP_LOGPROBS_B64.get() or self.stream:
+            return
+        if self.return_flat_raw_output_top_logprobs:
+            return
+        nums = self.top_logprobs_num
+        nums = nums if isinstance(nums, list) else [nums]
+        if any(num for num in nums if num is not None):
+            self.return_flat_raw_output_top_logprobs = True
+            self.return_flat_raw_top_logprobs_b64 = True
+
     def _validate_inputs(self):
         """Validate that the input configuration is valid."""
         if (
