@@ -16,9 +16,10 @@ def flat_default():
         yield
 
 
-def test_disabled_by_default():
+def test_disabled_without_env():
     obj = _request(top_logprobs_num=20)
-    obj.apply_default_flat_output_top_logprobs()
+    with envs.SGLANG_DEFAULT_FLAT_OUTPUT_TOP_LOGPROBS_B64.override(False):
+        obj.apply_default_flat_output_top_logprobs()
     assert not obj.return_flat_raw_output_top_logprobs
     assert not obj.return_flat_raw_top_logprobs_b64
 
