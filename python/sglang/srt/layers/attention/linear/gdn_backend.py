@@ -737,6 +737,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         _validate_gdn_linear_attn_backends(model_runner.linear_attn_backends)
         _validate_gdn_target_verify_layout(model_runner)
         super().__init__(model_runner)
+        if (
+            model_runner.model_config.hf_config.model_type == "olmicro"
+            and self.state_pool.mamba_cache.temporal.dtype != torch.float32
+        ):
+            raise ValueError("Olmicro requires FP32 GDN recurrent state")
         self.enable_mis = get_exec().features.enable_mis
         self.mis_metadata: Optional[GDNMISMetadata] = None
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape

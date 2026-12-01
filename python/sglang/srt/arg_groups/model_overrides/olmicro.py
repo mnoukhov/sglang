@@ -16,7 +16,4 @@ def _olmicro_overrides(server_args: Any, hf_config: Any) -> dict:
     return {
         **({"dtype": "bfloat16"} if cfg.dtype == "auto" else {}),
         "disable_radix_cache": True,
-        "linear_attn_decode_backend": "triton",
-        "linear_attn_prefill_backend": "triton",
-        "mamba_ssm_dtype": "float32",
     }
