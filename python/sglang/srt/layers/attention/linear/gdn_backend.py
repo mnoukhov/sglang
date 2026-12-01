@@ -396,9 +396,13 @@ class GDNKernelDispatcher:
         verify_backend: Optional[LinearAttnKernelBackend] = None,
         *,
         round_beta_to_input_dtype: bool = False,
+        beta_scale: float = 1.0,
+        round_beta_scaled_keys: bool = False,
     ):
         triton_kernel = TritonGDNKernel(
-            round_beta_to_input_dtype=round_beta_to_input_dtype
+            round_beta_to_input_dtype=round_beta_to_input_dtype,
+            beta_scale=beta_scale,
+            round_beta_scaled_keys=round_beta_scaled_keys,
         )
         self.tree_verify_kernel = triton_kernel
         xpu_kernel = None
@@ -703,6 +707,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
     prefill_graph_metadata: Optional[GDNPrefillGraphMetadata] = None
 
     def _create_kernel_dispatcher(self, backends):
+        config = self._model_runner.model_config.hf_config
+        is_olmicro = config.model_type == "olmicro"
+        if is_olmicro and not (
+            is_cuda() and backends.decode.is_triton() and backends.prefill.is_triton()
+        ):
+            raise ValueError("Olmicro requires the CUDA Triton GDN backend")
+        self._beta_scale = 2.0 if is_olmicro and config.linear_allow_neg_eigval else 1.0
         self._round_beta_to_input_dtype = (
             not is_cpu()
             and not is_npu()
@@ -718,6 +729,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             backends.prefill,
             backends.verify,
             round_beta_to_input_dtype=self._round_beta_to_input_dtype,
+            beta_scale=self._beta_scale,
+            round_beta_scaled_keys=is_olmicro,
         )
 
     def __init__(self, model_runner: ModelRunner):
@@ -1402,11 +1415,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
             **conv_kwargs,
         ).transpose(0, 1)[: mixed_qkv.shape[0]]
 
-    @staticmethod
     def _prefill_gates(
-        layer: RadixLinearAttention, a: torch.Tensor, b: torch.Tensor
+        self, layer: RadixLinearAttention, a: torch.Tensor, b: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
+        if self._beta_scale == 1.0:
+            return fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
+        return fused_gdn_gating(
+            layer.A_log, a, b, layer.dt_bias, beta_scale=self._beta_scale
+        )
 
     @staticmethod
     def _split_prefill_qkv(
