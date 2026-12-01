@@ -238,11 +238,11 @@ class OlmicroModel(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps, cast_x_before_out_mul=True
         )
 
-    def forward(self, input_ids, batch, input_embeds=None):
+    def forward(self, input_ids, positions, forward_batch, input_embeds=None):
         x = self.embed_tokens(input_ids) if input_embeds is None else input_embeds
         x = self.embed_norm(x * self.embed_scale)
         for layer in self.layers:
-            x = layer(x, batch)
+            x = layer(x, forward_batch)
         return self.norm(x)
 
 
@@ -271,7 +271,7 @@ class OlmicroForCausalLM(nn.Module):
         if forward_batch.forward_mode.is_idle():
             hidden = self.lm_head.weight.new_empty((0, self.config.hidden_size))
         else:
-            hidden = self.model(input_ids, forward_batch, input_embeds)
+            hidden = self.model(input_ids, positions, forward_batch, input_embeds)
         return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
 
     def get_input_embeddings(self):
