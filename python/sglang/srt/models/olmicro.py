@@ -10,7 +10,6 @@ from sglang.kernels.ops.activation.activation import (
 )
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
 from sglang.srt.configs.olmicro import OlmicroConfig
-from sglang.srt.distributed import get_pp_group
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -252,7 +251,7 @@ class OlmicroForCausalLM(nn.Module):
         super().__init__()
         if not is_cuda():
             raise ValueError("Olmicro requires an NVIDIA CUDA device")
-        if get_parallel().tp_size != 1 or get_pp_group().world_size != 1:
+        if get_parallel().tp_size != 1 or get_parallel().pp_size != 1:
             raise ValueError("Native Olmicro currently requires TP1/PP1")
         if quant_config is not None or torch.get_default_dtype() != torch.bfloat16:
             raise ValueError("Native Olmicro currently requires unquantized BF16")
