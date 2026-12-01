@@ -287,7 +287,8 @@ class OlmicroForCausalLM(nn.Module):
                 raise ValueError(f"Unexpected Olmicro checkpoint tensor: {name}")
             default_weight_loader(params[name], weight)
             loaded.add(name)
-            module_name, component, _ = name.rsplit(".", 2)
+            parameter_module, _, _ = name.rpartition(".")
+            module_name, _, component = parameter_module.rpartition(".")
             if component in (
                 "q_proj",
                 "k_proj",
