@@ -26,33 +26,28 @@ class OlmicroSiluAndMul(nn.Module):
         return silu_and_mul_with_activation_rounding(x)
 
 
+def _packed_shards(param_name, shards):
+    """Map checkpoint module names to (packed param, row offset, rows)."""
+    offsets, start = {}, 0
+    for name, size in shards:
+        offsets[name] = (param_name, start, size)
+        start += size
+    return offsets
+
+
 class OlmicroMLP(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.gate_proj = nn.Linear(
-            config.hidden_size, config.intermediate_size, bias=False
+        inter = config.intermediate_size
+        self.gate_up_proj = nn.Linear(config.hidden_size, 2 * inter, bias=False)
+        self.packed_shards = _packed_shards(
+            "gate_up_proj.weight", (("gate_proj", inter), ("up_proj", inter))
         )
-        self.up_proj = nn.Linear(
-            config.hidden_size, config.intermediate_size, bias=False
-        )
-        self.down_proj = nn.Linear(
-            config.intermediate_size, config.hidden_size, bias=False
-        )
+        self.down_proj = nn.Linear(inter, config.hidden_size, bias=False)
         self.act_fn = OlmicroSiluAndMul()
-        self.register_buffer(
-            "_gate_up_weight",
-            torch.empty(2 * config.intermediate_size, config.hidden_size),
-            persistent=False,
-        )
-
-    def refresh_packed_weights(self):
-        self._gate_up_weight.copy_(
-            torch.cat((self.gate_proj.weight, self.up_proj.weight))
-        )
 
     def forward(self, x):
-        gate_up = nn.functional.linear(x, self._gate_up_weight)
-        return self.down_proj(self.act_fn(gate_up))
+        return self.down_proj(self.act_fn(self.gate_up_proj(x)))
 
 
 class OlmicroGDN(nn.Module):
@@ -60,15 +55,20 @@ class OlmicroGDN(nn.Module):
         super().__init__()
         key_dim = config.linear_num_key_heads * config.linear_key_head_dim
         value_dim = config.linear_num_value_heads * config.linear_value_head_dim
-        self.conv_dims = (key_dim, key_dim, value_dim)
-        self.q_proj = nn.Linear(config.hidden_size, key_dim, bias=False)
-        self.k_proj = nn.Linear(config.hidden_size, key_dim, bias=False)
-        self.v_proj = nn.Linear(config.hidden_size, value_dim, bias=False)
-        self.register_buffer(
-            "_qkv_weight",
-            torch.empty(2 * key_dim + value_dim, config.hidden_size),
-            persistent=False,
+        qkv_dims = (key_dim, key_dim, value_dim)
+        self.qkv_proj = nn.Linear(config.hidden_size, sum(qkv_dims), bias=False)
+        # Depthwise causal-conv filters, packed as [q | k | v] rows of kernel taps.
+        self.conv_weight = nn.Parameter(
+            torch.empty(sum(qkv_dims), config.linear_conv_kernel_dim)
         )
+        self.packed_shards = {
+            **_packed_shards(
+                "qkv_proj.weight", zip(("q_proj", "k_proj", "v_proj"), qkv_dims)
+            ),
+            **_packed_shards(
+                "conv_weight", zip(("q_conv1d", "k_conv1d", "v_conv1d"), qkv_dims)
+            ),
+        }
         self.a_proj = nn.Linear(
             config.hidden_size, config.linear_num_value_heads, bias=False
         )
@@ -77,19 +77,6 @@ class OlmicroGDN(nn.Module):
         )
         self.g_proj = nn.Linear(config.hidden_size, value_dim, bias=False)
         self.o_proj = nn.Linear(value_dim, config.hidden_size, bias=False)
-        for name, dim in zip(("q_conv1d", "k_conv1d", "v_conv1d"), self.conv_dims):
-            setattr(
-                self,
-                name,
-                nn.Conv1d(
-                    dim, dim, config.linear_conv_kernel_dim, groups=dim, bias=False
-                ),
-            )
-        self.register_buffer(
-            "_conv_weights",
-            torch.empty(sum(self.conv_dims), config.linear_conv_kernel_dim),
-            persistent=False,
-        )
         self.A_log = nn.Parameter(
             torch.empty(config.linear_num_value_heads, dtype=torch.float32)
         )
@@ -98,7 +85,7 @@ class OlmicroGDN(nn.Module):
             config.linear_value_head_dim,
             eps=1e-5,
             activation="silu",
-            device=self.q_proj.weight.device,
+            device=self.qkv_proj.weight.device,
             dtype=torch.get_default_dtype(),
         )
         self.attn = RadixLinearAttention(
@@ -109,29 +96,13 @@ class OlmicroGDN(nn.Module):
             head_q_dim=config.linear_key_head_dim,
             head_k_dim=config.linear_key_head_dim,
             head_v_dim=config.linear_value_head_dim,
-            conv_weights=self._conv_weights,
+            conv_weights=self.conv_weight,
             A_log=self.A_log,
             dt_bias=self.dt_bias,
         )
 
-    def refresh_conv_weights(self):
-        # Keep release parameter names for checkpoint loading and live publication;
-        # fuse the depthwise filters once per reload, never per request/token.
-        self._conv_weights.copy_(
-            torch.cat(
-                (self.q_conv1d.weight, self.k_conv1d.weight, self.v_conv1d.weight),
-                dim=0,
-            ).squeeze(1)
-        )
-
-    def refresh_packed_weights(self):
-        self.refresh_conv_weights()
-        self._qkv_weight.copy_(
-            torch.cat((self.q_proj.weight, self.k_proj.weight, self.v_proj.weight))
-        )
-
     def forward(self, x, batch):
-        qkv = nn.functional.linear(x, self._qkv_weight)
+        qkv = self.qkv_proj(x)
         out = self.attn(batch, mixed_qkv=qkv, a=self.a_proj(x), b=self.b_proj(x))
         gate = self.g_proj(x)
         out = self.o_norm(
@@ -149,15 +120,11 @@ class OlmicroAttention(nn.Module):
         self.head_dim = config.head_dim
         size = self.heads * self.head_dim
         kv_size = self.kv_heads * self.head_dim
-        self.q_proj = nn.Linear(config.hidden_size, size, bias=False)
-        self.k_proj = nn.Linear(config.hidden_size, kv_size, bias=False)
-        self.v_proj = nn.Linear(config.hidden_size, kv_size, bias=False)
-        self.register_buffer(
-            "_qkv_weight",
-            torch.empty(size + 2 * kv_size, config.hidden_size),
-            persistent=False,
-        )
         self.qkv_sizes = (size, kv_size, kv_size)
+        self.qkv_proj = nn.Linear(config.hidden_size, sum(self.qkv_sizes), bias=False)
+        self.packed_shards = _packed_shards(
+            "qkv_proj.weight", zip(("q_proj", "k_proj", "v_proj"), self.qkv_sizes)
+        )
         self.o_proj = nn.Linear(size, config.hidden_size, bias=False)
         self.q_norm = RMSNorm(
             self.head_dim, eps=config.rms_norm_eps, cast_x_before_out_mul=True
@@ -175,15 +142,8 @@ class OlmicroAttention(nn.Module):
             layer_id=layer_id,
         )
 
-    def refresh_packed_weights(self):
-        self._qkv_weight.copy_(
-            torch.cat((self.q_proj.weight, self.k_proj.weight, self.v_proj.weight))
-        )
-
     def forward(self, x, batch):
-        q, k, v = nn.functional.linear(x, self._qkv_weight).split(
-            self.qkv_sizes, dim=-1
-        )
+        q, k, v = self.qkv_proj(x).split(self.qkv_sizes, dim=-1)
         q = self.q_norm(q.reshape(-1, self.heads, self.head_dim))
         k = self.k_norm(k.reshape(-1, self.kv_heads, self.head_dim))
         v = v.reshape(-1, self.kv_heads, self.head_dim)
@@ -281,28 +241,42 @@ class OlmicroForCausalLM(nn.Module):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
         loaded = set()
-        packed_modules = set()
+        modules = dict(self.named_modules())
         for name, weight in weights:
+            shard = self._packed_shard(modules, name)
+            if shard is not None:
+                name, start, rows = shard
+                # Checkpoint conv filters are [channels, 1, taps].
+                weight = weight.squeeze(1) if weight.dim() == 3 else weight
             if name not in params:
                 raise ValueError(f"Unexpected Olmicro checkpoint tensor: {name}")
-            default_weight_loader(params[name], weight)
+            if shard is None:
+                default_weight_loader(params[name], weight)
+            else:
+                target = params[name].data.narrow(0, start, rows)
+                if target.shape != weight.shape:
+                    raise ValueError(
+                        f"Olmicro shard shape mismatch for {name}: "
+                        f"{tuple(weight.shape)} vs {tuple(target.shape)}"
+                    )
+                target.copy_(weight)
             loaded.add(name)
-            parameter_module, _, _ = name.rpartition(".")
-            module_name, _, component = parameter_module.rpartition(".")
-            if component in (
-                "q_proj",
-                "k_proj",
-                "v_proj",
-                "gate_proj",
-                "up_proj",
-                "q_conv1d",
-                "k_conv1d",
-                "v_conv1d",
-            ):
-                packed_modules.add(module_name)
-        for name in packed_modules:
-            self.get_submodule(name).refresh_packed_weights()
         return loaded
 
+    @staticmethod
+    def _packed_shard(modules, name):
+        """Resolve a release tensor name to (packed param, row offset, rows)."""
+        module_name, _, leaf = name.rpartition(".")
+        parent_name, _, component = module_name.rpartition(".")
+        parent = modules.get(parent_name)
+        if leaf != "weight" or not isinstance(parent, _PACKED_MODULES):
+            return None
+        if component not in parent.packed_shards:
+            return None
+        packed_name, start, rows = parent.packed_shards[component]
+        return f"{parent_name}.{packed_name}", start, rows
+
+
+_PACKED_MODULES = (OlmicroMLP, OlmicroGDN, OlmicroAttention)
 
 EntryClass = OlmicroForCausalLM
